@@ -3,26 +3,80 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RF Monitor 433 — Live</title>
+<title>RF Spektar 430–440 MHz — Vodopad</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/paho-mqtt/1.0.1/mqttws31.min.js"></script>
 <style>
-* { box-sizing:border-box }
-body { margin:0; padding:18px; background:#101820; color:#edf4f7; font-family:Arial,sans-serif; }
-.container { max-width:500px; margin:auto; }
-h1 { color:#43d9a0; font-size:26px; margin-bottom:4px; }
-.card { background:#1c2933; border-radius:15px; padding:17px; margin:14px 0; }
-.grid { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
-.value { font-size:30px; font-weight:bold; color:#43d9a0; }
-.small { color:#9baeb9; font-size:12px; }
-canvas { width:100%; height:180px; }
-.status { color:#ffbd58; font-weight:bold; }
-#alert { color:#43d9a0; font-size:19px; font-weight:bold; }
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 16px;
+  background: #0d141c;
+  color: #edf4f7;
+  font-family: Arial, sans-serif;
+}
+.container {
+  max-width: 720px;
+  margin: auto;
+}
+h1 {
+  color: #43d9a0;
+  font-size: 24px;
+  margin: 0 0 4px 0;
+}
+.card {
+  background: #18232e;
+  border-radius: 14px;
+  padding: 14px 16px;
+  margin: 12px 0;
+}
+.grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+.value {
+  font-size: 22px;
+  font-weight: bold;
+  color: #43d9a0;
+  margin-top: 4px;
+}
+.small {
+  color: #9baeb9;
+  font-size: 12px;
+}
+.status {
+  color: #ffbd58;
+  font-weight: bold;
+  margin: 4px 0 0 0;
+}
+canvas {
+  width: 100%;
+  display: block;
+  border-radius: 8px;
+  background: #0a1017;
+}
+#spectrum {
+  height: 180px;
+}
+#waterfall {
+  height: 240px;
+}
+.axis-labels {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: #9baeb9;
+  margin-top: 6px;
+}
+@media (max-width: 560px) {
+  .grid { grid-template-columns: 1fr; }
+}
 </style>
 </head>
 <body>
 <div class="container">
-  <h1>RF MONITOR 433</h1>
-  <p class="small">ESP32 + CC1101 / Live Wi-Fi</p>
+  <h1>RF MONITOR 430–440 MHz</h1>
+  <p class="small">ESP32 + CC1101 • Spektar i Vodopad (MQTT Live)</p>
 
   <div class="card">
     <div class="small">STATUS VEZE SA SERVEROM</div>
@@ -31,8 +85,12 @@ canvas { width:100%; height:180px; }
 
   <div class="grid">
     <div class="card">
-      <div class="small">RSSI SIGNAL</div>
-      <div class="value" id="rssi">-- dBm</div>
+      <div class="small">NAJJAČI SIGNAL (PEAK)</div>
+      <div class="value" id="peak">-- dBm</div>
+    </div>
+    <div class="card">
+      <div class="small">FREKVENCIJA VRHA</div>
+      <div class="value" id="peakFreq">---.-- MHz</div>
     </div>
     <div class="card">
       <div class="small">DETEKCIJE</div>
@@ -41,68 +99,134 @@ canvas { width:100%; height:180px; }
   </div>
 
   <div class="card">
-    <div class="small">SIGNAL U REALNOM VREMENU</div>
-    <canvas id="chart"></canvas>
+    <div class="small">TRENUTNI SPEKTAR (430–440 MHz)</div>
+    <canvas id="spectrum"></canvas>
+    <div class="axis-labels">
+      <span>430.0 MHz</span>
+      <span>432.5 MHz</span>
+      <span>435.0 MHz</span>
+      <span>437.5 MHz</span>
+      <span>440.0 MHz</span>
+    </div>
   </div>
 
   <div class="card">
-    <div class="small">POSLEDNJA DETEKCIJA</div>
-    <div id="last">Nema detekcije</div>
-  </div>
-
-  <div class="card">
-    <div class="small">STATUS SIGNALA</div>
-    <div id="alert">ČEKAM SIGNAL...</div>
+    <div class="small">VODOPAD (WATERFALL — NOVIJI PODACI NA VRHU)</div>
+    <canvas id="waterfall"></canvas>
+    <div class="axis-labels">
+      <span>430.0 MHz</span>
+      <span>435.0 MHz</span>
+      <span>440.0 MHz</span>
+    </div>
   </div>
 </div>
 
 <script>
 const TOPIC = "rf-monitor-433/igor87drx/data";
 const $ = id => document.getElementById(id);
-const canvas = $("chart");
-const ctx = canvas.getContext("2d");
 
-let points = [];
-let previousCount = 0;
+const specCanvas = $("spectrum");
+const specCtx = specCanvas.getContext("2d");
 
-function drawChart() {
-  const width = canvas.clientWidth;
-  const height = canvas.clientHeight;
+const wfCanvas = $("waterfall");
+const wfCtx = wfCanvas.getContext("2d");
+
+let latestBins = [];
+let fStart = 430.0;
+let fStep = 0.25;
+
+function rssiToColor(rssi) {
+  // Mapira približno -110 dBm (slabo) -> -40 dBm (jako) u 0..1
+  let t = (rssi + 110) / 70;
+  if (t < 0) t = 0;
+  if (t > 1) t = 1;
+
+  if (t < 0.35) {
+    // Tamnoplava -> cijan
+    const k = t / 0.35;
+    return `rgb(10, ${Math.round(40 + 160 * k)}, ${Math.round(110 + 130 * k)})`;
+  } else if (t < 0.7) {
+    // Cijan -> zelena/žuta
+    const k = (t - 0.35) / 0.35;
+    return `rgb(${Math.round(240 * k)}, 225, ${Math.round(120 * (1 - k))})`;
+  } else {
+    // Žuta -> crvena
+    const k = (t - 0.7) / 0.3;
+    return `rgb(255, ${Math.round(225 * (1 - k * 0.85))}, 20)`;
+  }
+}
+
+function drawSpectrum() {
+  const width = specCanvas.clientWidth;
+  const height = specCanvas.clientHeight;
   const dpr = window.devicePixelRatio || 1;
-  canvas.width = width * dpr;
-  canvas.height = height * dpr;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, width, height);
+  specCanvas.width = width * dpr;
+  specCanvas.height = height * dpr;
+  specCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  specCtx.clearRect(0, 0, width, height);
 
-  ctx.strokeStyle = "#40515d";
-  ctx.lineWidth = 1;
-  for (let i = 0; i < 4; i++) {
-    let y = i * height / 3;
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(width, y);
-    ctx.stroke();
+  // Horizontalne mrežne linije (-110 do -30 dBm)
+  specCtx.strokeStyle = "#243444";
+  specCtx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = (i / 4) * (height - 16) + 8;
+    specCtx.beginPath();
+    specCtx.moveTo(0, y);
+    specCtx.lineTo(width, y);
+    specCtx.stroke();
   }
 
-  if (points.length < 2) return;
+  if (!latestBins.length) return;
 
-  ctx.strokeStyle = "#43d9a0";
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  points.forEach((value, i) => {
-    const x = i * width / (points.length - 1);
-    const y = height - ((value + 110) / 80) * height;
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
+  specCtx.strokeStyle = "#43d9a0";
+  specCtx.lineWidth = 2;
+  specCtx.beginPath();
+
+  latestBins.forEach((val, i) => {
+    const x = latestBins.length === 1 ? 0 : (i / (latestBins.length - 1)) * width;
+    let norm = (val + 110) / 80;
+    if (norm < 0) norm = 0;
+    if (norm > 1) norm = 1;
+    const y = height - 8 - norm * (height - 16);
+    if (i === 0) specCtx.moveTo(x, y);
+    else specCtx.lineTo(x, y);
   });
-  ctx.stroke();
+
+  specCtx.stroke();
+}
+
+function pushWaterfallRow(bins) {
+  if (!bins || !bins.length) return;
+
+  const width = wfCanvas.clientWidth;
+  const height = wfCanvas.clientHeight;
+  const dpr = window.devicePixelRatio || 1;
+
+  if (wfCanvas.width !== Math.round(width * dpr) || wfCanvas.height !== Math.round(height * dpr)) {
+    wfCanvas.width = Math.round(width * dpr);
+    wfCanvas.height = Math.round(height * dpr);
+  }
+
+  wfCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const rowHeight = 2;
+  // Pomeri postojeću sliku nadole za rowHeight piksela
+  wfCtx.drawImage(wfCanvas, 0, 0, width, height - rowHeight, 0, rowHeight, width, height - rowHeight);
+
+  const cellWidth = width / bins.length;
+  for (let i = 0; i < bins.length; i++) {
+    wfCtx.fillStyle = rssiToColor(bins[i]);
+    const x = Math.floor(i * cellWidth);
+    const w = Math.ceil(cellWidth) + 1;
+    wfCtx.fillRect(x, 0, w, rowHeight);
+  }
 }
 
 const client = new Paho.MQTT.Client(
   "broker.hivemq.com",
   8884,
   "/mqtt",
-  "web-rf433-" + Math.floor(Math.random() * 100000)
+  "web-rf433-wf-" + Math.floor(Math.random() * 100000)
 );
 
 client.onConnectionLost = () => {
@@ -113,31 +237,22 @@ client.onConnectionLost = () => {
 client.onMessageArrived = message => {
   try {
     const data = JSON.parse(message.payloadString);
-    const rssi = Number(data.rssi);
-    const active = Number(data.active) === 1;
+    if (!Array.isArray(data.bins) || data.bins.length === 0) return;
+
+    fStart = Number(data.f0) || 430.0;
+    fStep = Number(data.step) || 0.25;
+    latestBins = data.bins.map(Number);
+
+    const peak = Number(data.peak);
+    const pf = Number(data.pf);
     const count = Number(data.count);
 
-    if (!Number.isFinite(rssi) || !Number.isFinite(count)) return;
+    if (Number.isFinite(peak)) $("peak").textContent = peak + " dBm";
+    if (Number.isFinite(pf)) $("peakFreq").textContent = pf.toFixed(2) + " MHz";
+    if (Number.isFinite(count)) $("count").textContent = count;
 
-    $("rssi").textContent = rssi + " dBm";
-    $("count").textContent = count;
-
-    points.push(rssi);
-    if (points.length > 60) points.shift();
-    drawChart();
-
-    if (count > previousCount) {
-      $("last").textContent = new Date().toLocaleTimeString();
-    }
-    previousCount = count;
-
-    if (active) {
-      $("alert").textContent = "SIGNAL DETEKTOVAN!";
-      $("alert").style.color = "#ffbd58";
-    } else {
-      $("alert").textContent = "ČEKAM SIGNAL...";
-      $("alert").style.color = "#43d9a0";
-    }
+    drawSpectrum();
+    pushWaterfallRow(latestBins);
   } catch (e) {}
 };
 
@@ -155,8 +270,8 @@ function connectMQTT() {
   });
 }
 
-window.addEventListener("resize", drawChart);
-drawChart();
+window.addEventListener("resize", drawSpectrum);
+drawSpectrum();
 connectMQTT();
 </script>
 </body>
