@@ -1,0 +1,403 @@
+
+<!DOCTYPE html>
+<html lang="sr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RF Monitor 433</title>
+
+<style>
+* { box-sizing:border-box }
+
+body {
+  margin:0;
+  padding:18px;
+  background:#101820;
+  color:#edf4f7;
+  font-family:Arial,sans-serif;
+}
+
+.container {
+  max-width:500px;
+  margin:auto;
+}
+
+h1 {
+  color:#43d9a0;
+  font-size:26px;
+}
+
+.card {
+  background:#1c2933;
+  border-radius:15px;
+  padding:17px;
+  margin:14px 0;
+}
+
+.grid {
+  display:grid;
+  grid-template-columns:1fr 1fr;
+  gap:12px;
+}
+
+.value {
+  font-size:30px;
+  font-weight:bold;
+  color:#43d9a0;
+}
+
+.small {
+  color:#9baeb9;
+  font-size:12px;
+}
+
+button {
+  background:#159b70;
+  border:0;
+  border-radius:10px;
+  color:white;
+  padding:14px;
+  width:100%;
+  font-size:16px;
+  font-weight:bold;
+}
+
+canvas {
+  width:100%;
+  height:180px;
+}
+
+input[type=range] {
+  width:100%;
+  accent-color:#43d9a0;
+}
+
+.status {
+  color:#ffbd58;
+  font-weight:bold;
+}
+
+#alert {
+  color:#43d9a0;
+  font-size:19px;
+  font-weight:bold;
+}
+
+</style>
+</head>
+
+<body>
+<div class="container">
+
+<h1>📡 RF MONITOR 433</h1>
+<p class="small">ESP32-S3 + CC1101 / Bluetooth LE</p>
+
+<div class="card">
+  <button id="connect">POVEŽI ESP32</button>
+  <p id="connection" class="status">DISCONNECTED</p>
+</div>
+
+<div class="grid">
+
+<div class="card">
+  <div class="small">RSSI SIGNAL</div>
+  <div class="value" id="rssi">-- dBm</div>
+</div>
+
+<div class="card">
+  <div class="small">DETEKCIJE</div>
+  <div class="value" id="count">0</div>
+</div>
+
+</div>
+
+<div class="card">
+  <div class="small">SIGNAL U REALNOM VREMENU</div>
+  <canvas id="chart"></canvas>
+</div>
+
+<div class="card">
+  <div class="small">POSLEDNJA DETEKCIJA</div>
+  <div id="last">Nema detekcije</div>
+</div>
+
+<div class="card">
+  <div class="small">STATUS SIGNALA</div>
+  <div id="alert">ČEKAM SIGNAL...</div>
+</div>
+
+<div class="card">
+  <b>RSSI PRAG</b>
+  <h2 id="thresholdValue">-75 dBm</h2>
+
+  <input
+    type="range"
+    id="threshold"
+    min="-110"
+    max="-30"
+    value="-75"
+  >
+
+  <p class="small">
+    Niža vrednost = veća osetljivost
+  </p>
+</div>
+
+<div class="card">
+  <label>
+    <input type="checkbox" id="sound" checked>
+    Zvučno upozorenje
+  </label>
+  <br><br>
+  <label>
+    <input type="checkbox" id="vibration" checked>
+    Vibracija telefona
+  </label>
+</div>
+
+</div>
+
+<script>
+const SERVICE =
+"12345678-1234-1234-1234-123456789000";
+
+const DATA =
+"12345678-1234-1234-1234-123456789001";
+
+const CONFIG =
+"12345678-1234-1234-1234-123456789002";
+
+let device;
+let dataCharacteristic;
+let configCharacteristic;
+
+let points = [];
+let previousActive = false;
+let previousCount = 0;
+
+const $ = id => document.getElementById(id);
+
+const canvas = $("chart");
+const ctx = canvas.getContext("2d");
+
+function drawChart() {
+
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  const dpr = window.devicePixelRatio || 1;
+
+  canvas.width = width * dpr;
+  canvas.height = height * dpr;
+
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+
+  ctx.clearRect(0,0,width,height);
+
+  ctx.strokeStyle = "#40515d";
+  ctx.lineWidth = 1;
+
+  for(let i=0;i<4;i++) {
+    let y = i*height/3;
+    ctx.beginPath();
+    ctx.moveTo(0,y);
+    ctx.lineTo(width,y);
+    ctx.stroke();
+  }
+
+  if(points.length < 2) return;
+
+  ctx.strokeStyle = "#43d9a0";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+
+  points.forEach((value,i) => {
+
+    const x = i*width/(points.length-1);
+
+    // RSSI opseg -110 do -30 dBm
+    const y = height -
+      ((value+110)/80)*height;
+
+    if(i===0) ctx.moveTo(x,y);
+    else ctx.lineTo(x,y);
+
+  });
+
+  ctx.stroke();
+}
+
+function beep() {
+
+  if(!$("sound").checked) return;
+
+  try {
+    const audio = new AudioContext();
+    const oscillator = audio.createOscillator();
+    const gain = audio.createGain();
+
+    oscillator.frequency.value = 900;
+    gain.gain.value = 0.12;
+
+    oscillator.connect(gain);
+    gain.connect(audio.destination);
+
+    oscillator.start();
+
+    setTimeout(() => {
+      oscillator.stop();
+      audio.close();
+    },180);
+
+  } catch(e) {}
+}
+
+function signalAlert() {
+
+  beep();
+
+  if($("vibration").checked &&
+     navigator.vibrate) {
+    navigator.vibrate([200,100,200]);
+  }
+}
+
+function updateData(text) {
+
+  const values = text.trim().split(",");
+
+  if(values.length !== 3) return;
+
+  const rssi = Number(values[0]);
+  const active = values[1] === "1";
+  const count = Number(values[2]);
+
+  if(!Number.isFinite(rssi) ||
+     !Number.isFinite(count)) return;
+
+  $("rssi").textContent = rssi + " dBm";
+  $("count").textContent = count;
+
+  points.push(rssi);
+
+  if(points.length > 60) {
+    points.shift();
+  }
+
+  drawChart();
+
+  if(count > previousCount) {
+    $("last").textContent =
+      new Date().toLocaleTimeString();
+
+    signalAlert();
+  }
+
+  previousCount = count;
+
+  if(active) {
+    $("alert").textContent = "SIGNAL DETEKTOVAN!";
+    $("alert").style.color = "#ffbd58";
+  } else {
+    $("alert").textContent = "ČEKAM SIGNAL...";
+    $("alert").style.color = "#43d9a0";
+  }
+
+  previousActive = active;
+}
+
+async function connectDevice() {
+
+  try {
+
+    if(!navigator.bluetooth) {
+      alert("Koristi Chrome na Androidu.");
+      return;
+    }
+
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{services:[SERVICE]}]
+    });
+
+    $("connection").textContent = "POVEZIVANJE...";
+
+    device.addEventListener(
+      "gattserverdisconnected",
+      () => {
+        $("connection").textContent =
+          "DISCONNECTED";
+      }
+    );
+
+    const server = await device.gatt.connect();
+
+    const service =
+      await server.getPrimaryService(SERVICE);
+
+    dataCharacteristic =
+      await service.getCharacteristic(DATA);
+
+    configCharacteristic =
+      await service.getCharacteristic(CONFIG);
+
+    dataCharacteristic.addEventListener(
+      "characteristicvaluechanged",
+      event => {
+
+        const text = new TextDecoder().decode(
+          event.target.value
+        );
+
+        updateData(text);
+      }
+    );
+
+    await dataCharacteristic.startNotifications();
+
+    $("connection").textContent = "CONNECTED ✓";
+
+    await setThreshold(Number($("threshold").value));
+
+  } catch(error) {
+
+    $("connection").textContent =
+      "GREŠKA: " + error.message;
+
+  }
+}
+
+async function setThreshold(value) {
+
+  $("thresholdValue").textContent =
+    value + " dBm";
+
+  if(!configCharacteristic) return;
+
+  try {
+    const data = new TextEncoder().encode(
+      String(value)
+    );
+
+    await configCharacteristic.writeValue(data);
+
+  } catch(error) {
+    console.log(error);
+  }
+}
+
+$("connect").addEventListener(
+  "click", connectDevice
+);
+
+$("threshold").addEventListener(
+  "input", event => {
+    setThreshold(Number(event.target.value));
+  }
+);
+
+window.addEventListener("resize", drawChart);
+
+drawChart();
+</script>
+
+</body>
+</html>
