@@ -136,8 +136,8 @@ let fStart = 430.0;
 let fStep = 0.25;
 
 function rssiToColor(rssi) {
-  // Mapira približno -110 dBm (slabo) -> -40 dBm (jako) u 0..1
-  let t = (rssi + 110) / 70;
+  // Osetljiva skala za slabije do umerene signale (-100 dBm -> -65 dBm)
+  let t = (rssi + 100) / 35;
   if (t < 0) t = 0;
   if (t > 1) t = 1;
 
@@ -165,7 +165,6 @@ function drawSpectrum() {
   specCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
   specCtx.clearRect(0, 0, width, height);
 
-  // Horizontalne mrežne linije (-110 do -30 dBm)
   specCtx.strokeStyle = "#243444";
   specCtx.lineWidth = 1;
   for (let i = 0; i <= 4; i++) {
@@ -187,92 +186,4 @@ function drawSpectrum() {
     let norm = (val + 110) / 80;
     if (norm < 0) norm = 0;
     if (norm > 1) norm = 1;
-    const y = height - 8 - norm * (height - 16);
-    if (i === 0) specCtx.moveTo(x, y);
-    else specCtx.lineTo(x, y);
-  });
-
-  specCtx.stroke();
-}
-
-function pushWaterfallRow(bins) {
-  if (!bins || !bins.length) return;
-
-  const width = wfCanvas.clientWidth;
-  const height = wfCanvas.clientHeight;
-  const dpr = window.devicePixelRatio || 1;
-
-  if (wfCanvas.width !== Math.round(width * dpr) || wfCanvas.height !== Math.round(height * dpr)) {
-    wfCanvas.width = Math.round(width * dpr);
-    wfCanvas.height = Math.round(height * dpr);
-  }
-
-  wfCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-  const rowHeight = 2;
-  // Pomeri postojeću sliku nadole za rowHeight piksela
-  wfCtx.drawImage(wfCanvas, 0, 0, width, height - rowHeight, 0, rowHeight, width, height - rowHeight);
-
-  const cellWidth = width / bins.length;
-  for (let i = 0; i < bins.length; i++) {
-    wfCtx.fillStyle = rssiToColor(bins[i]);
-    const x = Math.floor(i * cellWidth);
-    const w = Math.ceil(cellWidth) + 1;
-    wfCtx.fillRect(x, 0, w, rowHeight);
-  }
-}
-
-const client = new Paho.MQTT.Client(
-  "broker.hivemq.com",
-  8884,
-  "/mqtt",
-  "web-rf433-wf-" + Math.floor(Math.random() * 100000)
-);
-
-client.onConnectionLost = () => {
-  $("connection").textContent = "PREKINUTA VEZA — POKUŠAVAM PONOVO...";
-  setTimeout(connectMQTT, 3000);
-};
-
-client.onMessageArrived = message => {
-  try {
-    const data = JSON.parse(message.payloadString);
-    if (!Array.isArray(data.bins) || data.bins.length === 0) return;
-
-    fStart = Number(data.f0) || 430.0;
-    fStep = Number(data.step) || 0.25;
-    latestBins = data.bins.map(Number);
-
-    const peak = Number(data.peak);
-    const pf = Number(data.pf);
-    const count = Number(data.count);
-
-    if (Number.isFinite(peak)) $("peak").textContent = peak + " dBm";
-    if (Number.isFinite(pf)) $("peakFreq").textContent = pf.toFixed(2) + " MHz";
-    if (Number.isFinite(count)) $("count").textContent = count;
-
-    drawSpectrum();
-    pushWaterfallRow(latestBins);
-  } catch (e) {}
-};
-
-function connectMQTT() {
-  client.connect({
-    useSSL: true,
-    onSuccess: () => {
-      $("connection").textContent = "LIVE ONLINE ✓";
-      client.subscribe(TOPIC);
-    },
-    onFailure: () => {
-      $("connection").textContent = "GREŠKA PRI POVEZIVANJU — POKUŠAVAM...";
-      setTimeout(connectMQTT, 3000);
-    }
-  });
-}
-
-window.addEventListener("resize", drawSpectrum);
-drawSpectrum();
-connectMQTT();
-</script>
-</body>
-</html>
+    const y = height - 8 - norm * (
