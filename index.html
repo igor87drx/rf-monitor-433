@@ -81,6 +81,7 @@ canvas {
   <div class="card">
     <div class="small">STATUS VEZE SA SERVEROM</div>
     <p id="connection" class="status">POVEZIVANJE...</p>
+    <div id="debugInfo" class="small" style="margin-top:4px;">Topic: rf-monitor-433/igor87drx/data</div>
   </div>
 
   <div class="grid">
@@ -123,6 +124,11 @@ canvas {
 
 <script>
 const TOPIC = "rf-monitor-433/igor87drx/data";
+const BROKERS = [
+  { host: "broker.emqx.io",   port: 8084, path: "/mqtt" },
+  { host: "broker.hivemq.com", port: 8884, path: "/mqtt" }
+];
+
 const $ = id => document.getElementById(id);
 
 const specCanvas = $("spectrum");
@@ -132,25 +138,22 @@ const wfCanvas = $("waterfall");
 const wfCtx = wfCanvas.getContext("2d");
 
 let latestBins = [];
-let fStart = 430.0;
-let fStep = 0.25;
+let brokerIndex = 0;
+let client = null;
+let reconnectTimer = null;
 
 function rssiToColor(rssi) {
-  // Osetljiva skala za slabije do umerene signale (-100 dBm -> -65 dBm)
   let t = (rssi + 100) / 35;
   if (t < 0) t = 0;
   if (t > 1) t = 1;
 
   if (t < 0.35) {
-    // Tamnoplava -> cijan
     const k = t / 0.35;
     return `rgb(10, ${Math.round(40 + 160 * k)}, ${Math.round(110 + 130 * k)})`;
   } else if (t < 0.7) {
-    // Cijan -> zelena/žuta
     const k = (t - 0.35) / 0.35;
     return `rgb(${Math.round(240 * k)}, 225, ${Math.round(120 * (1 - k))})`;
   } else {
-    // Žuta -> crvena
     const k = (t - 0.7) / 0.3;
     return `rgb(255, ${Math.round(225 * (1 - k * 0.85))}, 20)`;
   }
@@ -159,9 +162,11 @@ function rssiToColor(rssi) {
 function drawSpectrum() {
   const width = specCanvas.clientWidth;
   const height = specCanvas.clientHeight;
+  if (!width || !height) return;
+
   const dpr = window.devicePixelRatio || 1;
-  specCanvas.width = width * dpr;
-  specCanvas.height = height * dpr;
+  specCanvas.width = Math.round(width * dpr);
+  specCanvas.height = Math.round(height * dpr);
   specCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
   specCtx.clearRect(0, 0, width, height);
 
@@ -186,4 +191,121 @@ function drawSpectrum() {
     let norm = (val + 110) / 80;
     if (norm < 0) norm = 0;
     if (norm > 1) norm = 1;
-    const y = height - 8 - norm * (
+    const y = height - 8 - norm * (height - 16);
+    if (i === 0) specCtx.moveTo(x, y);
+    else specCtx.lineTo(x, y);
+  });
+
+  specCtx.stroke();
+}
+
+function pushWaterfallRow(bins) {
+  if (!bins || !bins.length) return;
+
+  const width = wfCanvas.clientWidth;
+  const height = wfCanvas.clientHeight;
+  if (!width || !height) return;
+
+  if (wfCanvas.width !== width || wfCanvas.height !== height) {
+    wfCanvas.width = width;
+    wfCanvas.height = height;
+    wfCtx.fillStyle = "#0a1017";
+    wfCtx.fillRect(0, 0, width, height);
+  }
+
+  const rowHeight = 2;
+  wfCtx.drawImage(wfCanvas, 0, 0, width, height - rowHeight, 0, rowHeight, width, height - rowHeight);
+
+  const cellWidth = width / bins.length;
+  for (let i = 0; i < bins.length; i++) {
+    wfCtx.fillStyle = rssiToColor(bins[i]);
+    const x = Math.floor(i * cellWidth);
+    const w = Math.ceil(cellWidth) + 1;
+    wfCtx.fillRect(x, 0, w, rowHeight);
+  }
+}
+
+function handleMessage(message) {
+  try {
+    const data = JSON.parse(message.payloadString);
+    if (!Array.isArray(data.bins) || data.bins.length === 0) return;
+
+    latestBins = data.bins.map(Number);
+
+    const peak = Number(data.peak);
+    const pf = Number(data.pf);
+    const count = Number(data.count);
+
+    if (Number.isFinite(peak)) $("peak").textContent = peak + " dBm";
+    if (Number.isFinite(pf)) $("peakFreq").textContent = pf.toFixed(2) + " MHz";
+    if (Number.isFinite(count)) $("count").textContent = count;
+
+    $("connection").textContent = "LIVE ONLINE ✓";
+    $("connection").style.color = "#43d9a0";
+
+    drawSpectrum();
+    pushWaterfallRow(latestBins);
+  } catch (e) {
+    $("debugInfo").textContent = "Greška u JSON poruci: " + e.message;
+  }
+}
+
+function scheduleReconnect() {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(() => {
+    brokerIndex = (brokerIndex + 1) % BROKERS.length;
+    connectMQTT();
+  }, 3000);
+}
+
+function connectMQTT() {
+  const cfg = BROKERS[brokerIndex];
+  const clientId = "web-rf433-" + Math.floor(Math.random() * 100000);
+
+  $("connection").textContent = "POVEZIVANJE...";
+  $("connection").style.color = "#ffbd58";
+  $("debugInfo").textContent = `Broker: wss://${cfg.host}:${cfg.port}${cfg.path} | Topic: ${TOPIC}`;
+
+  try {
+    client = new Paho.MQTT.Client(cfg.host, cfg.port, cfg.path, clientId);
+
+    client.onConnectionLost = resp => {
+      $("connection").textContent = "PREKINUTA VEZA — POKUŠAVAM PONOVO...";
+      $("connection").style.color = "#ffbd58";
+      if (resp && resp.errorMessage) {
+        $("debugInfo").textContent = "Veza prekinuta: " + resp.errorMessage;
+      }
+      scheduleReconnect();
+    };
+
+    client.onMessageArrived = handleMessage;
+
+    client.connect({
+      useSSL: true,
+      timeout: 6,
+      keepAliveInterval: 30,
+      onSuccess: () => {
+        $("connection").textContent = "POVEZAN (ČEKAM PODATKE)...";
+        $("connection").style.color = "#43d9a0";
+        $("debugInfo").textContent = `Povezan na ${cfg.host}:${cfg.port} | Topic: ${TOPIC}`;
+        client.subscribe(TOPIC);
+      },
+      onFailure: err => {
+        $("connection").textContent = "GREŠKA PRI POVEZIVANJU — MENJAM BROKER...";
+        $("connection").style.color = "#ff6b6b";
+        $("debugInfo").textContent = `Neuspeh (${cfg.host}:${cfg.port}): ${err && err.errorMessage ? err.errorMessage : "timeout/blokada"}`;
+        scheduleReconnect();
+      }
+    });
+  } catch (e) {
+    $("debugInfo").textContent = "Greška inicijalizacije: " + e.message;
+    scheduleReconnect();
+  }
+}
+
+window.addEventListener("resize", drawSpectrum);
+drawSpectrum();
+connectMQTT();
+</script>
+</body>
+</html>
